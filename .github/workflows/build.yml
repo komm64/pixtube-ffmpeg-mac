@@ -1,0 +1,136 @@
+name: build
+
+# LGPL-only FFmpeg for macOS arm64. No --enable-gpl, no --enable-nonfree.
+# H.264 comes from the OS encoder (h264_videotoolbox), ProRes from prores_ks,
+# VP8/VP9 with alpha from libvpx (BSD). Shared libraries, so a user can swap them.
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+env:
+  FFMPEG_VERSION: "8.1.4"
+  FFMPEG_SHA256: "8155bdaf6640bfcec206d543a152832d1737a225eb64edf7d9e4f912f0f04bac"
+  LIBVPX_VERSION: "1.17.0"
+  LIBVPX_SHA256: "1020f184046187baa2985dbde38e0691f49c44088bca7a1842b0236c6081dc0a"
+  MACOSX_DEPLOYMENT_TARGET: "12.0"
+
+jobs:
+  build:
+    runs-on: macos-14
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Fetch sources
+        run: |
+          mkdir -p sources
+          curl -fsSLo sources/ffmpeg-$FFMPEG_VERSION.tar.xz https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz
+          curl -fsSLo sources/libvpx-$LIBVPX_VERSION.tar.gz https://github.com/webmproject/libvpx/archive/refs/tags/v$LIBVPX_VERSION.tar.gz
+          echo "$FFMPEG_SHA256  sources/ffmpeg-$FFMPEG_VERSION.tar.xz" | shasum -a 256 -c
+          echo "$LIBVPX_SHA256  sources/libvpx-$LIBVPX_VERSION.tar.gz" | shasum -a 256 -c
+
+      - name: Build libvpx (static, PIC)
+        run: |
+          tar xf sources/libvpx-$LIBVPX_VERSION.tar.gz
+          cd libvpx-$LIBVPX_VERSION
+          ./configure --prefix="$PWD/../deps" --target=arm64-darwin21-gcc \
+            --enable-pic --disable-shared --enable-static \
+            --disable-examples --disable-tools --disable-docs --disable-unit-tests
+          make -j3
+          make install
+
+      - name: Build FFmpeg
+        run: |
+          tar xf sources/ffmpeg-$FFMPEG_VERSION.tar.xz
+          cd ffmpeg-$FFMPEG_VERSION
+          PKG_CONFIG_PATH="$PWD/../deps/lib/pkgconfig" ./configure \
+            --prefix="$PWD/../out" \
+            --install-name-dir='@loader_path' \
+            --enable-shared --disable-static \
+            --disable-autodetect \
+            --enable-videotoolbox --enable-audiotoolbox --enable-zlib \
+            --enable-libvpx \
+            --disable-network --disable-ffplay --disable-doc --disable-debug \
+            --pkg-config-flags=--static
+          make -j3
+          make install
+
+      - name: Stage runtime
+        run: |
+          mkdir -p dist/ffmpeg dist/licenses
+          cp out/bin/ffmpeg out/bin/ffprobe dist/ffmpeg/
+          for f in out/lib/*.dylib; do
+            [ -L "$f" ] && continue
+            cp "$f" dist/ffmpeg/
+          done
+          # Binaries ask for the versioned names (libavcodec.62.dylib); keep only those.
+          cd dist/ffmpeg
+          for f in lib*.dylib; do
+            want=$(otool -D "$f" | tail -1 | sed 's|@loader_path/||')
+            [ "$f" = "$want" ] || mv "$f" "$want"
+          done
+
+      - name: Verify
+        run: |
+          cd dist/ffmpeg
+          # Every non-system dependency must resolve next to the binary.
+          if otool -L ffmpeg ffprobe lib*.dylib | grep -E '^\s' | grep -vE '@loader_path|/usr/lib/|/System/Library/'; then
+            echo "unexpected library path" >&2; exit 1
+          fi
+          ./ffmpeg -hide_banner -L > ../license.txt
+          grep -q "Lesser General Public" ../license.txt
+          ./ffmpeg -hide_banner -buildconf > ../buildconf.txt
+          if grep -E 'enable-(gpl|nonfree|version3)' ../buildconf.txt; then exit 1; fi
+          ./ffmpeg -hide_banner -encoders | grep -E ' (h264_videotoolbox|prores_ks|aac) '
+          ./ffmpeg -hide_banner -decoders | grep -E ' (libvpx|libvpx-vp9) '
+          ./ffmpeg -hide_banner -f lavfi -i testsrc2=s=320x240:d=1 -c:v prores_ks -profile:v 4444 -y ../t.mov
+          ./ffmpeg -hide_banner -f lavfi -i testsrc2=s=320x240:d=1 -c:v h264_videotoolbox -b:v 2M -y ../t.mp4 \
+            || echo "::warning::h264_videotoolbox did not encode on this runner (no hardware encoder in the VM)"
+          ./ffprobe -hide_banner ../t.mov
+
+      - name: Notices
+        run: |
+          cp ffmpeg-$FFMPEG_VERSION/COPYING.LGPLv2.1 dist/licenses/FFmpeg-LGPL-2.1.txt
+          cp libvpx-$LIBVPX_VERSION/LICENSE dist/licenses/libvpx-LICENSE.txt
+          cp libvpx-$LIBVPX_VERSION/PATENTS dist/licenses/libvpx-PATENTS.txt
+          {
+            echo "FFmpeg notice"
+            echo "============="
+            echo
+            echo "The included FFmpeg, FFprobe and libav dylibs are an LGPL build of unmodified FFmpeg"
+            echo "$FFMPEG_VERSION for macOS arm64. They may be replaced with a compatible build."
+            echo
+            echo "Build: $(dist/ffmpeg/ffmpeg -hide_banner -version | head -1)"
+            echo "Configuration: $(dist/ffmpeg/ffmpeg -hide_banner -version | sed -n 's/^configuration: //p')"
+            echo "FFmpeg source: https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
+            echo "FFmpeg source SHA-256: $FFMPEG_SHA256"
+            echo "libvpx $LIBVPX_VERSION (BSD, linked statically into libavcodec): https://github.com/webmproject/libvpx/archive/refs/tags/v$LIBVPX_VERSION.tar.gz"
+            echo "libvpx source SHA-256: $LIBVPX_SHA256"
+            echo "H.264 encoding uses the macOS VideoToolbox encoder; no H.264 encoder is included."
+            echo "License: FFmpeg-LGPL-2.1.txt (FFmpeg), libvpx-LICENSE.txt and libvpx-PATENTS.txt (libvpx)"
+          } > dist/licenses/FFmpeg-NOTICE.txt
+          cat dist/licenses/FFmpeg-NOTICE.txt
+
+      - name: Package
+        run: |
+          tar -C dist -czf ffmpeg-$FFMPEG_VERSION-macos-arm64-lgpl.tar.gz ffmpeg licenses
+          shasum -a 256 ffmpeg-$FFMPEG_VERSION-macos-arm64-lgpl.tar.gz | tee SHA256SUMS
+          shasum -a 256 sources/* | tee -a SHA256SUMS
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ffmpeg-macos-arm64-lgpl
+          path: |
+            ffmpeg-*-macos-arm64-lgpl.tar.gz
+            SHA256SUMS
+          retention-days: 90
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sources
+          path: sources/
+          retention-days: 90
