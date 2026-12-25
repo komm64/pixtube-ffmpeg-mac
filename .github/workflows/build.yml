@@ -2,7 +2,8 @@ name: build
 
 # LGPL-only FFmpeg for macOS arm64. No --enable-gpl, no --enable-nonfree.
 # H.264 comes from the OS encoder (h264_videotoolbox), ProRes from prores_ks,
-# VP8/VP9 with alpha from libvpx (BSD). Shared libraries, so a user can swap them.
+# VP8/VP9 with alpha from libvpx (BSD). Static ffmpeg/ffprobe: an app signs them ad hoc
+# with the hardened runtime, and library validation would reject ad-hoc dylibs.
 
 on:
   workflow_dispatch:
@@ -49,8 +50,7 @@ jobs:
           cd ffmpeg-$FFMPEG_VERSION
           PKG_CONFIG_PATH="$PWD/../deps/lib/pkgconfig" ./configure \
             --prefix="$PWD/../out" \
-            --install-name-dir='@loader_path' \
-            --enable-shared --disable-static \
+            --disable-shared --enable-static \
             --disable-autodetect \
             --enable-videotoolbox --enable-audiotoolbox --enable-zlib \
             --enable-libvpx \
@@ -63,22 +63,12 @@ jobs:
         run: |
           mkdir -p dist/ffmpeg dist/licenses
           cp out/bin/ffmpeg out/bin/ffprobe dist/ffmpeg/
-          for f in out/lib/*.dylib; do
-            [ -L "$f" ] && continue
-            cp "$f" dist/ffmpeg/
-          done
-          # Binaries ask for the versioned names (libavcodec.62.dylib); keep only those.
-          cd dist/ffmpeg
-          for f in lib*.dylib; do
-            want=$(otool -D "$f" | tail -1 | sed 's|@loader_path/||')
-            [ "$f" = "$want" ] || mv "$f" "$want"
-          done
 
       - name: Verify
         run: |
           cd dist/ffmpeg
           # Every non-system dependency must resolve next to the binary.
-          if otool -L ffmpeg ffprobe lib*.dylib | grep -E '^\s' | grep -vE '@loader_path|/usr/lib/|/System/Library/'; then
+          if otool -L ffmpeg ffprobe | grep -E '^\s' | grep -vE '/usr/lib/|/System/Library/'; then
             echo "unexpected library path" >&2; exit 1
           fi
           ./ffmpeg -hide_banner -L > ../license.txt
@@ -101,14 +91,14 @@ jobs:
             echo "FFmpeg notice"
             echo "============="
             echo
-            echo "The included FFmpeg, FFprobe and libav dylibs are an LGPL build of unmodified FFmpeg"
-            echo "$FFMPEG_VERSION for macOS arm64. They may be replaced with a compatible build."
+            echo "The included ffmpeg and ffprobe are statically linked LGPL builds of unmodified FFmpeg"
+            echo "$FFMPEG_VERSION for macOS arm64. They may be replaced with any compatible build of the same programs."
             echo
             echo "Build: $(dist/ffmpeg/ffmpeg -hide_banner -version | head -1)"
             echo "Configuration: $(dist/ffmpeg/ffmpeg -hide_banner -version | sed -n 's/^configuration: //p')"
             echo "FFmpeg source: https://ffmpeg.org/releases/ffmpeg-$FFMPEG_VERSION.tar.xz"
             echo "FFmpeg source SHA-256: $FFMPEG_SHA256"
-            echo "libvpx $LIBVPX_VERSION (BSD, linked statically into libavcodec): https://github.com/webmproject/libvpx/archive/refs/tags/v$LIBVPX_VERSION.tar.gz"
+            echo "libvpx $LIBVPX_VERSION (BSD, linked statically): https://github.com/webmproject/libvpx/archive/refs/tags/v$LIBVPX_VERSION.tar.gz"
             echo "libvpx source SHA-256: $LIBVPX_SHA256"
             echo "H.264 encoding uses the macOS VideoToolbox encoder; no H.264 encoder is included."
             echo "License: FFmpeg-LGPL-2.1.txt (FFmpeg), libvpx-LICENSE.txt and libvpx-PATENTS.txt (libvpx)"
